@@ -18,6 +18,87 @@ function toast(msg) {
   clearTimeout(toast._t);
   toast._t = setTimeout(() => toastEl.classList.remove('show'), 2600);
 }
+const AR_DIGITS = '٠١٢٣٤٥٦٧٨٩';
+function num(n) {
+  return String(n == null ? '' : n).replace(/[0-9]/g, (d) => AR_DIGITS[Number(d)]);
+}
+
+// ---------- أصوات قصيرة، ملفات جوّه التطبيق ----------
+const sfxOn = () => { try { return localStorage.getItem('khu_sfx') !== '0'; } catch { return true; } };
+function playSfx(name) {
+  if (!sfxOn()) return;
+  try {
+    const a = new Audio(`/sfx/${name}.mp3`);
+    a.preload = 'auto';
+    a.volume = 0.85;
+    const p = a.play();
+    if (p && p.catch) p.catch(() => {});
+  } catch { /* الوضع الصامت أو المتصفح رافض الصوت */ }
+}
+function setSfx(on) {
+  try { localStorage.setItem('khu_sfx', on ? '1' : '0'); } catch { /* وضع خاص */ }
+  document.querySelectorAll('[data-sfx]').forEach((b) => {
+    b.textContent = on ? '🔊' : '🔇';
+    b.setAttribute('aria-pressed', on ? 'false' : 'true');
+    b.setAttribute('aria-label', on ? 'الصوت شغال — اضغط للكتم' : 'الصوت مكتوم — اضغط للتشغيل');
+  });
+  if (on) playSfx('correct');
+}
+const sfxButton = () => `<button class="sfxBtn" type="button" data-sfx aria-pressed="${sfxOn() ? 'false' : 'true'}" aria-label="${sfxOn() ? 'الصوت شغال — اضغط للكتم' : 'الصوت مكتوم — اضغط للتشغيل'}">${sfxOn() ? '🔊' : '🔇'}</button>`;
+
+// ---------- لحظات بلس ----------
+const plusMoment = { info: null, shownThisSession: false };
+const dayKey = () => { const d = new Date(); return `${d.getFullYear()}-${d.getMonth() + 1}-${d.getDate()}`; };
+const readFlag = (k) => { try { return localStorage.getItem(k); } catch { return null; } };
+const writeFlag = (k, v) => { try { localStorage.setItem(k, v); } catch { /* وضع خاص */ } };
+const plusDismissedToday = () => readFlag('khu_plus_off') === dayKey();
+function dismissPlusToday() { writeFlag('khu_plus_off', dayKey()); plusMoment.shownThisSession = true; }
+async function plusInfo() {
+  if (!plusMoment.info) {
+    try { plusMoment.info = await api('plus/state'); } catch { plusMoment.info = { premium: true }; }
+  }
+  return plusMoment.info;
+}
+function plusOfferLine(p) {
+  return `كل الدروس بدل ${num(p.freeLessons || 3)}، وإجابات بلا حد بدل ${num(p.freeAnswersPerDay || 20)} في اليوم، وتقرير تفصيلي لكل مهارة`;
+}
+function upsellSheet({ title, body, note }) {
+  if (document.getElementById('upsell')) return;
+  plusMoment.shownThisSession = true;
+  const el = document.createElement('div');
+  el.id = 'upsell';
+  el.className = 'sheetWrap';
+  el.innerHTML = `
+    <div class="sheetBack" data-close="1"></div>
+    <div class="sheet" role="dialog" aria-modal="true">
+      <h2>${esc(title)}</h2>
+      <p>${esc(body)}</p>
+      ${note ? `<p class="small muted">${esc(note)}</p>` : ''}
+      <div class="row" style="margin-top:12px">
+        <a class="btn gold" href="#/plus">اعرف عن Plus</a>
+        <button class="btn ghost" type="button" data-close="1">مش دلوقتي</button>
+      </div>
+    </div>`;
+  document.body.appendChild(el);
+  el.addEventListener('click', (e) => {
+    if (e.target.closest('[data-close]')) {
+      dismissPlusToday();
+      el.remove();
+    }
+  });
+}
+async function plusLineUnder(where) {
+  if (plusMoment.shownThisSession || plusDismissedToday()) return;
+  const p = await plusInfo();
+  if (!p || p.premium) return;
+  if (where.querySelector('.plusLine')) return;
+  plusMoment.shownThisSession = true;
+  const line = document.createElement('p');
+  line.className = 'plusLine small muted';
+  line.innerHTML = `عايز تكمل؟ <a href="#/plus">Plus</a> بيفتح ${esc(plusOfferLine(p))}.`;
+  where.appendChild(line);
+}
+
 async function api(path, opts = {}) {
   const res = await fetch('/api/' + path, {
     method: opts.method || 'GET',
@@ -30,32 +111,75 @@ async function api(path, opts = {}) {
   if (!res.ok) {
     const err = new Error((data && data.error) || 'حصل خطأ');
     err.status = res.status;
+    err.data = data;
     throw err;
   }
   return data;
 }
 
 // ---------- speech ----------
+// كروم أندرويد بيفشل في حالات كتير: الأصوات بتوصل متأخرة (voiceschanged)،
+// ولو الكلام اتحفظ في متغيّر محلي بيتجمع كـgarbage قبل ما ينطق فيطلع ساكت،
+// وcancel() ورا بعضه بياكل أول نطق. بنحل التلاتة هنا.
 let enVoice = null;
+let voicesReady = null;
+let currentUtt = null;          // مرجع دائم: من غير كده كروم أندرويد بينطق ولا حاجة
+let speechBroken = false;
+
 function pickVoice() {
   try {
     const vs = window.speechSynthesis.getVoices() || [];
     enVoice = vs.find((v) => /en[-_]US/i.test(v.lang)) || vs.find((v) => /^en/i.test(v.lang)) || null;
-  } catch { enVoice = null; }
+    return vs.length > 0;
+  } catch { enVoice = null; return false; }
 }
-if ('speechSynthesis' in window) {
+
+if ('speechSynthesis' in window && typeof SpeechSynthesisUtterance === 'function') {
   pickVoice();
-  window.speechSynthesis.onvoiceschanged = pickVoice;
+  voicesReady = new Promise((resolve) => {
+    if (pickVoice()) return resolve(true);
+    let done = false;
+    const finish = () => { if (!done) { done = true; resolve(pickVoice() || true); } };
+    window.speechSynthesis.onvoiceschanged = () => { pickVoice(); finish(); };
+    setTimeout(finish, 1200);   // مفيش حدث أصوات؟ نكمّل برضه بـlang=en-US
+  });
+} else {
+  speechBroken = true;
+  voicesReady = Promise.resolve(false);
 }
+
 function speakEnglish(text) {
-  try {
-    const u = new SpeechSynthesisUtterance(text);
-    u.lang = 'en-US';
-    u.rate = 0.85;
-    if (enVoice) u.voice = enVoice;
-    window.speechSynthesis.cancel();
-    window.speechSynthesis.speak(u);
-  } catch { /* no speech engine on this device */ }
+  if (speechBroken || !('speechSynthesis' in window)) {
+    toast('الصوت مش متاح في المتصفح ده — افتح التطبيق في كروم أو سفاري');
+    return;
+  }
+  const go = () => {
+    try {
+      const synth = window.speechSynthesis;
+      if (synth.paused) synth.resume();
+      synth.cancel();
+      const u = new SpeechSynthesisUtterance(String(text));
+      u.lang = 'en-US';
+      u.rate = 0.85;
+      u.pitch = 1;
+      if (enVoice) u.voice = enVoice;
+      let started = false;
+      u.onstart = () => { started = true; };
+      u.onerror = () => { started = true; };  // خطأ واضح من المحرّك، مش سكوت
+      currentUtt = u;                         // امسكه عشان مايتجمعش
+      // لو مفيش صوت طالع بعد ثانية ونص، نقولها بصراحة بدل السكوت
+      setTimeout(() => {
+        if (!started && !window.speechSynthesis.speaking) {
+          toast('مفيش صوت طالع من الجهاز — اتأكد إن صوت الميديا مفتوح، أو افتح التطبيق في كروم/سفاري');
+        }
+      }, 1500);
+      // cancel ثم speak فورًا بيسكتوا على أندرويد، فبنستنى شوية صغيرة
+      setTimeout(() => { try { window.speechSynthesis.speak(u); } catch {} }, 60);
+    } catch {
+      toast('مش قادر أشغّل الصوت على الجهاز ده');
+    }
+  };
+  Promise.resolve(voicesReady).then(go, go);
 }
 const SR = window.SpeechRecognition || window.webkitSpeechRecognition || null;
 
@@ -149,7 +273,10 @@ async function viewLearn() {
   }).join('');
 
   view.innerHTML = `
-    <h1>أهلاً ${esc(state.user.name)}</h1>
+    <div class="row" style="align-items:center;margin-bottom:4px">
+      <h1 style="margin:0">أهلاً ${esc(state.user.name)}</h1>
+      ${sfxButton()}
+    </div>
     <p class="lede">جلسة قصيرة كل يوم أحسن من ساعة مرة في الأسبوع.</p>
     <div class="card">
       <div class="stat">
@@ -165,8 +292,25 @@ async function viewLearn() {
     <button class="btn gold bigbtn" id="start">ابدأ جلسة</button>
     <div class="row" style="margin-top:10px">
       <a class="btn ghost" href="#/progress">شوف تقدّمك</a>
+      <a class="btn ghost" href="#/report">التقرير</a>
       <button class="btn ghost" id="signout">خروج</button>
+    </div>
+    <div class="card plusCard" id="plusCard">
+      <b>خطوة بلس</b>
+      <p class="muted" id="plusLine">كل الدروس، وإجابات بلا حد، وتقرير تفصيلي — ١٠٠٠ جنيه مرة واحدة.</p>
+      <a class="btn ghost small" href="#/plus">اعرف عن Plus</a>
     </div>`;
+
+  api('plus/state').then((p) => {
+    const card = document.getElementById('plusCard');
+    if (!card) return;
+    if (p.premium) { card.remove(); return; }
+    const line = document.getElementById('plusLine');
+    if (!line) return;
+    line.textContent = p.lastRequest && p.lastRequest.status === 'pending'
+      ? 'طلبك مستني التفعيل — أول ما نتأكد من التحويل هيشتغل على طول.'
+      : `كل الدروس بدل ${num(p.freeLessons)}، وإجابات بلا حد بدل ${num(p.freeAnswersPerDay)} في اليوم، وتقرير تفصيلي — ${num(p.price)} جنيه مرة واحدة.`;
+  }).catch(() => {});
 
   document.getElementById('start').addEventListener('click', () => { location.hash = '#/session'; });
   document.getElementById('signout').addEventListener('click', async () => {
@@ -187,6 +331,16 @@ async function viewSession() {
       s.item = data.item;
       s.shownAt = Date.now();
     } catch (err) {
+      if (err.status === 402 && err.data && err.data.plus) {
+        const p = await plusInfo();
+        upsellSheet({
+          title: 'خلصت إجاباتك المجانية النهاردة',
+          body: `استعملت ${num(err.data.used)} من ${num(err.data.limit)} إجابة في الخطة المجانية. بلس بيفتحلك ${plusOfferLine(p)}.`,
+          note: `الاشتراك ${num(p.price)} جنيه — دفعة واحدة على إنستاباي، والتفعيل بإيد.`,
+        });
+        location.hash = '#/learn';
+        return;
+      }
       view.innerHTML = `<div class="card"><h2>مش قادر أبدأ</h2><p class="muted">${esc(err.message)}</p>
         <a class="btn ghost" href="#/learn">رجوع</a></div>`;
       return;
@@ -222,7 +376,8 @@ function questionBody(item) {
     const mic = SR
       ? `<button class="mic" id="mic" aria-label="اتكلم"><svg viewBox="0 0 24 24" width="30" height="30" aria-hidden="true" focusable="false"><path d="M12 3a3 3 0 0 1 3 3v6a3 3 0 0 1-6 0V6a3 3 0 0 1 3-3z" fill="currentColor"/><path d="M6.5 11.5a5.5 5.5 0 0 0 11 0" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/><path d="M12 17.5V21" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg></button>
          <div class="say">دوس على الميكروفون وقول الكلمة</div>
-         <p class="heard" id="heard"></p>`
+         <p class="heard" id="heard">لو الميكروفون مش سامعك، فيه زرار تحت بديل.</p>
+         <button class="btn ghost small" id="selfCheck">الميكروفون مش سامع؟ قولها ودوس هنا</button>`
       : `<button class="btn ghost bigbtn" id="selfCheck">قلتها بصوت عالي</button>
          <div class="say">المتصفح ده مش بيسجّل الصوت، فإنت اللي تأكّد إنك قلتها</div>`;
     return `
@@ -252,9 +407,10 @@ function renderQuestion() {
 
   view.innerHTML = `
     <div class="practice">
-      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px">
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:6px">
         <a class="btn ghost small" href="#/learn">رجوع</a>
         <span class="pill">${s.correct} صح من ${s.asked}</span>
+        ${sfxButton()}
       </div>
       <div class="bar"><i style="width:${pct}%"></i></div>
       <span class="skill">${SKILL_LABEL[item.skill] || ''}</span>
@@ -270,7 +426,6 @@ function renderQuestion() {
   const play = document.getElementById('play');
   if (play) {
     play.addEventListener('click', () => speakEnglish(item.audio || item.word));
-    setTimeout(() => speakEnglish(item.audio || item.word), 350);
   }
   const hear = document.getElementById('hear');
   if (hear) hear.addEventListener('click', () => speakEnglish(item.word));
@@ -287,28 +442,63 @@ function renderQuestion() {
 
   const mic = document.getElementById('mic');
   if (mic) {
-    mic.addEventListener('click', () => {
+    const heardEl = document.getElementById('heard');
+    const say = (t) => { if (heardEl) heardEl.textContent = t; };
+
+    mic.addEventListener('click', async () => {
       if (s.busy) return;
+      if (!SR) { say('المتصفح ده مش بيسجّل صوت — افتح في كروم على أندرويد أو سفاري على آيفون.'); return; }
+      if (!window.isSecureContext) { say('التسجيل محتاج اتصال آمن (https).'); return; }
+
+      mic.classList.add('on');
+      say('بستأذن الميكروفون…');
+
+      // الإذن الأول، وبعدين التسجيل: على أندرويد لازم getUserMedia قبل recognition
+      try {
+        const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+        stream.getTracks().forEach((t) => t.stop());
+      } catch (err) {
+        mic.classList.remove('on');
+        say(err && err.name === 'NotAllowedError'
+          ? 'لازم تسمح للميكروفون: من أيقونة القفل جنب اللينك ← أذونات ← ميكروفون ← سماح.'
+          : 'مش قادر أوصل للميكروفون. اتأكد إنه مش مستخدم في تطبيق تاني.');
+        return;
+      }
+
       let rec;
-      try { rec = new SR(); } catch { toast('الميكروفون مش شغال هنا'); return; }
+      try { rec = new SR(); } catch { mic.classList.remove('on'); say('الميكروفون مش شغال هنا.'); return; }
       rec.lang = 'en-US';
       rec.interimResults = false;
       rec.maxAlternatives = 3;
-      mic.classList.add('on');
-      document.getElementById('heard').textContent = 'بتسمعك…';
+      say('بتسمعك… اتكلم دلوقتي');
+
       rec.onresult = async (ev) => {
         mic.classList.remove('on');
-        const said = ev.results[0][0].transcript || '';
-        document.getElementById('heard').textContent = 'سمعتك: ' + said;
+        const said = String((ev.results[0] && ev.results[0][0] && ev.results[0][0].transcript) || '').trim();
+        if (!said) { say('مسمعتش حاجة، جرّب تاني — اتكلم أقرب للميكروفون.'); return; }
+        say('سمعتك: ' + said);
         s.busy = true;
         await submit({ transcript: said });
       };
-      rec.onerror = () => {
+
+      rec.onerror = (ev) => {
         mic.classList.remove('on');
-        document.getElementById('heard').textContent = 'مقدرتش أسمعك، جرّب تاني أو دوس «قلتها».';
+        const code = (ev && ev.error) || '';
+        if (code === 'not-allowed' || code === 'service-not-allowed') {
+          say('لازم تسمح للميكروفون من إعدادات المتصفح، وبعدها جرّب تاني.');
+        } else if (code === 'no-speech') {
+          say('مسمعتش حاجة، جرّب تاني — اتكلم أقرب للميكروفون.');
+        } else if (code === 'network') {
+          say('التعرّف على الصوت محتاج نت. لو النت شغال، جرّب كروم بدل المتصفح اللي جوّه التطبيق.');
+        } else if (code === 'audio-capture') {
+          say('مفيش ميكروفون متاح على الجهاز ده.');
+        } else {
+          say('مقدرتش أسمعك، جرّب تاني أو دوس «قلتها بصوت عالي».');
+        }
       };
+
       rec.onend = () => mic.classList.remove('on');
-      try { rec.start(); } catch { mic.classList.remove('on'); }
+      try { rec.start(); } catch { mic.classList.remove('on'); say('جرّب تدوس تاني — التسجيل مبدأش.'); }
     });
   }
 
@@ -317,6 +507,8 @@ function renderQuestion() {
     selfCheck.addEventListener('click', async () => {
       if (s.busy) return;
       s.busy = true;
+      const h = document.getElementById('heard');
+      if (h) h.textContent = 'تمام — سجّلناها ليك.';
       await submit({ transcript: '', selfCheck: true });
     });
   }
@@ -343,7 +535,12 @@ async function submit(payload, btn) {
         ? `صح — ${data.expected} يعني «${data.meaning}»`
         : `لأ — الصح ${data.expected} يعني «${data.meaning}»${data.heard ? ' (سمعتك: ' + data.heard + ')' : ''}`;
     }
-    speakEnglish(data.expected);
+    playSfx(data.correct ? 'correct' : 'wrong');
+    setTimeout(() => speakEnglish(data.expected), 260);
+
+    if (!plusMoment.shownThisSession && !plusDismissedToday()) {
+      plusInfo().then((p) => { if (p && !p.premium) plusLineUnder(document.querySelector('.practice') || view); }).catch(() => {});
+    }
 
     setTimeout(() => {
       s.item = data.next;
@@ -377,6 +574,20 @@ async function finishSession() {
       <a class="btn" href="#/progress">شوف بقى إنت بتعرف تعمل إيه</a>
       <p style="margin-top:10px"><button class="btn gold bigbtn" id="again">جلسة تانية</button></p>
     </div>`;
+  playSfx(session.score >= 80 ? 'result-good' : 'result-mid');
+  if (!readFlag('khu_plus_first')) {
+    writeFlag('khu_plus_first', dayKey());
+    plusInfo().then((p) => {
+      if (p && !p.premium) {
+        const card = view.querySelector('.card');
+        if (!card || card.querySelector('.plusLine')) return;
+        const line = document.createElement('p');
+        line.className = 'plusLine small muted';
+        line.innerHTML = `عايز المزيد؟ <a href="#/plus">Plus</a> بيفتح ${esc(plusOfferLine(p))}.`;
+        card.appendChild(line);
+      }
+    }).catch(() => {});
+  }
   state.session = null;
   document.getElementById('again').addEventListener('click', () => { location.hash = '#/session'; });
 }
@@ -429,6 +640,137 @@ async function viewProgress() {
     </div>`;
 }
 
+
+// ---------- خطوة بلس ----------
+async function viewPlus() {
+  view.innerHTML = `<div class="loading">بنجهّز صفحة بلس…</div>`;
+  const d = await api('plus/state');
+  plusMoment.info = d;
+  const rows = d.features.map((f) => `
+    <div class="prow"><span>${esc(f.title)}</span><b class="pf">${esc(f.free)}</b><b class="pp">${esc(f.plus)}</b></div>`).join('');
+
+  const formCard = d.premium ? '' : d.lastRequest && d.lastRequest.status === 'pending' ? '' : `<div class="card">
+          <h2>بعد ما تحوّل</h2>
+          <p class="muted">حوّل ${num(d.price)} جنيه على إنستاباي (${esc(d.payHandle)}) واكتب رقم العملية هنا، أو ارفع صورة الإيصال.</p>
+          <div class="field"><label for="sname">الاسم اللي حوّلت بيه</label><input id="sname" autocomplete="name" required></div>
+          <div class="field"><label for="sphone">رقم الموبايل اللي حوّلت منه</label><input id="sphone" type="tel" inputmode="tel" dir="ltr" required></div>
+          <div class="field"><label for="ref">رقم عملية التحويل</label><input id="ref" inputmode="numeric" autocomplete="off"></div>
+          <div class="field"><label for="receipt">أو صورة الإيصال</label><input id="receipt" type="file" accept="image/*"></div>
+          <p class="err" id="plusErr"></p>
+          <button class="btn gold" id="sendPlus" type="button">ابعت الطلب</button>
+        </div>`;
+  const status = d.premium
+    ? `<div class="card"><h2>بلس شغال</h2><p class="muted">${d.premiumUntil ? 'الاشتراك لحد ' + esc(new Date(d.premiumUntil).toLocaleDateString('ar-EG')) : 'الاشتراك مدى الحياة.'}</p></div>`
+    : d.lastRequest && d.lastRequest.status === 'pending'
+      ? `<div class="card"><h2>طلبك وصل</h2><p class="muted">مستني مراجعة التحويل. أول ما نتأكد هنفعّله على طول.</p></div>`
+      : '';
+
+  view.innerHTML = `
+    <h1>خطوة بلس</h1>
+    <p class="lede">دفعة واحدة على إنستاباي، والتفعيل بإيد — من غير كروت ولا اشتراك تلقائي.</p>
+    ${status}
+    <div class="card">
+      <h2>اللي بياخده المشترك</h2>
+      <div class="prow head"><span></span><b class="pf">مجانًا</b><b class="pp">بلس</b></div>
+      ${rows}
+      <p class="price">${num(d.price)} <small>جنيه</small></p>
+      <p class="muted small">دفعة واحدة. مدة الاشتراك بتتحدد وقت التفعيل (شهر / سنة / مدى الحياة).</p>
+      <a class="btn gold" href="${esc(d.payUrl)}" target="_blank" rel="noopener">افتح لينك الدفع على إنستاباي</a>
+      <p class="muted small">أو حوّل على: <b dir="ltr">${esc(d.payHandle)}</b></p>
+    </div>
+    ${formCard}
+    <div class="row" style="margin-top:10px">
+      <a class="btn ghost" href="#/learn">رجوع</a>
+      ${sfxButton()}
+    </div>`;
+
+  const send = document.getElementById('sendPlus');
+  if (send) {
+    send.addEventListener('click', async () => {
+      const errEl = document.getElementById('plusErr');
+      errEl.textContent = '';
+      const reference = (document.getElementById('ref') || {}).value || '';
+      const file = (document.getElementById('receipt') || {}).files?.[0];
+      let receipt = null;
+      if (file) {
+        if (file.size > 1200000) { errEl.textContent = 'الصورة كبيرة — خليها أصغر من ١.٢ ميجا'; return; }
+        receipt = await new Promise((res) => {
+          const fr = new FileReader();
+          fr.onload = () => res(String(fr.result || ''));
+          fr.onerror = () => res(null);
+          fr.readAsDataURL(file);
+        });
+      }
+      send.disabled = true;
+      try {
+        await api('plus/request', { method: 'POST', body: { reference, receipt,
+          senderName: (document.getElementById('sname') || {}).value || '',
+          senderPhone: (document.getElementById('sphone') || {}).value || '' } });
+        plusMoment.info = null;
+        toast('وصلنا طلبك — مستني المراجعة');
+        viewPlus();
+      } catch (err) {
+        errEl.textContent = err.message;
+        send.disabled = false;
+      }
+    });
+  }
+}
+
+// ---------- التقرير التفصيلي (بلس) ----------
+async function viewReport() {
+  view.innerHTML = `<div class="loading">بنجهّز التقرير…</div>`;
+  let d;
+  try {
+    d = await api('report');
+  } catch (err) {
+    if (err.status === 402 && err.data && err.data.plus) {
+      let price = 1000;
+      try { const st = await api('plus/state'); price = st.price || price; } catch { /* الافتراضي */ }
+      upsellSheet({
+        title: 'التقرير التفصيلي في بلس',
+        body: 'التقرير بيوريك كل مهارة لوحدها (سماع، قراءة، كلام، استخدام)، أقوى الكلمات وضعفها، وآخر ١٢ جلسة — وده بيفتح مع بلس.',
+        note: `الاشتراك ${num(price)} جنيه — دفعة واحدة على إنستاباي، والتفعيل بإيد.`,
+      });
+      location.hash = '#/learn';
+      return;
+    }
+    throw err;
+  }
+
+  const label = { listen: 'سماع', read: 'قراءة', speak: 'كلام', use: 'استخدام' };
+  const skills = Object.entries(d.bySkill).map(([k, v]) => `
+    <div class="prow"><span>${label[k] || k}</span><b class="pf">${num(v.attempts)} محاولة</b><b class="pp">${num(v.accuracy)}%</b></div>`).join('');
+  const weak = d.weak.length
+    ? d.weak.map((w) => `<span class="pill">${esc(w.key)} · ${label[w.skill] || w.skill}</span>`).join(' ')
+    : '<span class="muted">مفيش كلمات ضعيفة مسجّلة لحد دلوقتي.</span>';
+  const sessions = d.sessions.length
+    ? d.sessions.map((x) => `<div class="prow"><span>${esc(new Date(x.endedAt).toLocaleDateString('ar-EG'))}</span><b class="pf">${num(x.correct)}/${num(x.total)}</b><b class="pp">${num(x.score)}%</b></div>`).join('')
+    : '<p class="muted">لسه مفيش جلسات.</p>';
+
+  view.innerHTML = `
+    <div class="row" style="align-items:center">
+      <h1 style="margin:0">التقرير</h1>
+      ${sfxButton()}
+    </div>
+    <div class="card">
+      <h2>المهارات</h2>
+      ${skills}
+    </div>
+    <div class="card">
+      <h2>كلمات محتاجة شغل</h2>
+      <p>${weak}</p>
+    </div>
+    <div class="card">
+      <h2>آخر الجلسات</h2>
+      ${sessions}
+    </div>
+    <div class="row" style="margin-top:10px">
+      <a class="btn ghost" href="#/progress">تقدّمي</a>
+      <a class="btn ghost" href="#/learn">رجوع</a>
+    </div>`;
+}
+
 // ---------- router ----------
 async function route() {
   const hash = location.hash || '#/';
@@ -443,6 +785,8 @@ async function route() {
     if (hash === '#/learn') { state.session = null; return viewLearn(); }
     if (hash === '#/session') { state.session = null; return viewSession(); }
     if (hash === '#/progress') return viewProgress();
+    if (hash === '#/plus') return viewPlus();
+    if (hash === '#/report') return viewReport();
     return viewLanding();
   } catch (err) {
     if (err.status === 401) { state.user = null; location.hash = '#/'; return; }
@@ -450,6 +794,11 @@ async function route() {
       <a class="btn ghost" href="#/learn">جرّب تاني</a></div>`;
   }
 }
+
+document.addEventListener('click', (e) => {
+  const b = e.target.closest('[data-sfx]');
+  if (b) { e.preventDefault(); setSfx(!sfxOn()); }
+});
 
 window.addEventListener('hashchange', route);
 route();
@@ -470,7 +819,7 @@ window.addEventListener('beforeinstallprompt', (e) => {
     b.id = 'pwaInstall';
     b.type = 'button';
     b.textContent = 'تثبيت';
-    b.style.cssText = 'margin-inline-start:8px;min-height:36px;padding:6px 12px;border-radius:10px;border:1px solid #6d1f2c;background:transparent;color:#6d1f2c;font:inherit;font-size:14px;cursor:pointer';
+    b.className = 'install'; b.style.cssText = 'margin-inline-start:8px;cursor:pointer';
     b.addEventListener('click', async () => {
       if (!INSTALL_PROMPT) return;
       INSTALL_PROMPT.prompt();
