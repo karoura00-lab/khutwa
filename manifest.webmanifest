@@ -1,0 +1,41 @@
+{
+  "id": "/",
+  "name": "خطوة — إنجليزي من الصفر",
+  "short_name": "خطوة",
+  "description": "إنجليزي من الصفر للي بيتكلم عربي: تسمع، تقرا، تقول، وتستخدم. دروس قصيرة وواحد واحد.",
+  "lang": "ar",
+  "dir": "rtl",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "display_override": [
+    "standalone",
+    "minimal-ui"
+  ],
+  "orientation": "portrait",
+  "background_color": "#fbf5e6",
+  "theme_color": "#6d1f2c",
+  "categories": [
+    "education"
+  ],
+  "icons": [
+    {
+      "src": "/icons/icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/icons/icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/icons/icon-maskable-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "maskable"
+    }
+  ]
+}
