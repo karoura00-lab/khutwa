@@ -6,6 +6,8 @@ import {
   LESSONS, SKILLS, chooseNext, buildQuestion, itemByKey, updateStrength,
   speechMatches, canDoStatements,
 } from '../lib/engine.js';
+import { adminConfigured, checkPassword, isAdmin, adminCookieValue, ADMIN_COOKIE, COOKIE_ATTRS } from '../lib/admin.js';
+import { PLUS_DEFAULTS, PLUS_FEATURES, DURATIONS, premiumActive, plusConfig } from '../lib/plus.js';
 
 const COOKIE = 'khu_session';
 const MAX_AGE = 60 * 60 * 24 * 30;
@@ -54,13 +56,13 @@ async function currentUser(req) {
   const token = cookies(req.headers.cookie)[COOKIE];
   if (!token) return null;
   return one(
-    `SELECT u.id, u.email, u.name FROM sessions s JOIN users u ON u.id = s.user_id
+    `SELECT u.id, u.email, u.name, u.premium, u.premium_until FROM sessions s JOIN users u ON u.id = s.user_id
       WHERE s.token_hash = $1 AND s.expires_at > now()`, [hashToken(token)]);
 }
 
 const EMAIL_RE = /^[^@\s]+@[^@\s]+\.[^@\s]{2,}$/;
 
-async function lessonProgress(userId) {
+async function lessonProgress(userId, premium = false) {
   const rows = await q('SELECT item_key, skill, strength::float, attempts FROM mastery WHERE user_id = $1', [userId]);
   const byItem = new Map();
   rows.forEach((r) => {
@@ -83,12 +85,16 @@ async function lessonProgress(userId) {
     const prev = lessons[i - 1];
     if (prev.done >= Math.ceil(prev.total * 0.66)) unlocked.push(l.id);
   });
-  lessons.forEach((l) => { l.unlocked = unlocked.includes(l.id); });
+  lessons.forEach((l) => {
+    l.unlocked = unlocked.includes(l.id);
+    l.plusLocked = !premium && l.id > PLUS_DEFAULTS.freeLessons;
+  });
+  if (!premium) unlocked = unlocked.filter((id) => id <= PLUS_DEFAULTS.freeLessons);
   return { lessons, unlocked, canDo: canDoStatements(rows) };
 }
 
-async function sessionState(userId) {
-  const { lessons, unlocked, canDo } = await lessonProgress(userId);
+async function sessionState(userId, premium = false) {
+  const { lessons, unlocked, canDo } = await lessonProgress(userId, premium);
   const totals = await one(
     `SELECT COUNT(*)::int AS attempts, COUNT(*) FILTER (WHERE correct)::int AS ok
        FROM attempts WHERE user_id = $1`, [userId]);
@@ -113,9 +119,123 @@ async function sessionState(userId) {
 export default async function handler(req, res) {
   const route = String(req.url || '').split('?')[0].replace(/^\/api\/?/, '').replace(/\/$/, '');
   const method = req.method || 'GET';
+  const url = new URL(req.url || '/', 'http://localhost');
 
   try {
     await ensureSchema();
+
+    // ------------------------------------------------------------------ أدمن
+    if (route === 'admin/login' && method === 'POST') {
+      const b = await readBody(req);
+      if (!adminConfigured()) return fail(res, 503, 'صفحة الأدمن مش مظبوطة');
+      if (!checkPassword(b.password)) return fail(res, 401, 'الباسورد غلط');
+      res.setHeader('Set-Cookie', `${ADMIN_COOKIE}=${adminCookieValue()}; ${COOKIE_ATTRS}`);
+      return json(res, 200, { ok: true });
+    }
+
+    if (route === 'admin/logout' && method === 'POST') {
+      res.setHeader('Set-Cookie', `${ADMIN_COOKIE}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0`);
+      return json(res, 200, { ok: true });
+    }
+
+    if (route === 'admin/users' && method === 'GET') {
+      if (!isAdmin(req.headers.cookie)) return fail(res, 401, 'ادخل بكلمة السر الأول');
+      const rows = await q(
+        `SELECT u.id, u.email, u.name, u.created_at, u.premium, u.premium_until,
+                (SELECT COUNT(*)::int FROM attempts a WHERE a.user_id = u.id) AS attempts
+           FROM users u ORDER BY u.created_at DESC LIMIT 500`);
+      return json(res, 200, {
+        totals: {
+          users: rows.length,
+          premium: rows.filter((r) => premiumActive(r)).length,
+          attempts: rows.reduce((a, r) => a + r.attempts, 0),
+        },
+        users: rows.map((r) => ({
+          id: Number(r.id), email: r.email, name: r.name, created_at: r.created_at,
+          attempts: r.attempts, premium: premiumActive(r), premiumUntil: r.premium_until,
+        })),
+      });
+    }
+
+    if (route === 'admin/plus' && method === 'GET') {
+      if (!isAdmin(req.headers.cookie)) return fail(res, 401, 'ادخل بكلمة السر الأول');
+      const status = ['pending', 'active', 'rejected', 'all'].includes(String(url.searchParams.get('status')))
+        ? String(url.searchParams.get('status')) : 'pending';
+      const rows = await q(
+        `SELECT p.id, p.email, p.amount, p.reference, p.receipt IS NOT NULL AS has_receipt, p.status,
+                p.sender_name, p.sender_phone,
+                p.duration, p.created_at, p.decided_at, u.premium, u.premium_until
+           FROM plus_requests p JOIN users u ON u.id = p.user_id
+          ${status === 'all' ? '' : 'WHERE p.status = $1'}
+          ORDER BY p.created_at DESC LIMIT 200`, status === 'all' ? [] : [status]);
+      const counts = await q(`SELECT status, COUNT(*)::int AS n FROM plus_requests GROUP BY status`);
+      return json(res, 200, {
+        status,
+        counts: counts.reduce((a, r) => ({ ...a, [r.status]: r.n }), {}),
+        requests: rows.map((r) => ({
+          id: Number(r.id), email: r.email, amount: Number(r.amount),
+          reference: r.reference, hasReceipt: !!r.has_receipt, status: r.status,
+          senderName: r.sender_name, senderPhone: r.sender_phone,
+          duration: r.duration, createdAt: r.created_at, decidedAt: r.decided_at,
+          premium: premiumActive(r), premiumUntil: r.premium_until,
+        })),
+      });
+    }
+
+    if (route === 'admin/plus/receipt' && method === 'GET') {
+      if (!isAdmin(req.headers.cookie)) return fail(res, 401, 'ادخل بكلمة السر الأول');
+      const row = await one('SELECT receipt FROM plus_requests WHERE id = $1', [Number(url.searchParams.get('id'))]);
+      if (!row || !row.receipt) return fail(res, 404, 'مفيش صورة');
+      const m = /^data:(image\/[a-z]+);base64,(.*)$/.exec(row.receipt);
+      if (!m) return fail(res, 404, 'صورة غير صالحة');
+      res.statusCode = 200;
+      res.setHeader('Content-Type', m[1]);
+      res.setHeader('Cache-Control', 'no-store');
+      return res.end(Buffer.from(m[2], 'base64'));
+    }
+
+    if (route === 'admin/plus/decide' && method === 'POST') {
+      if (!isAdmin(req.headers.cookie)) return fail(res, 401, 'ادخل بكلمة السر الأول');
+      const b = await readBody(req);
+      const id = Number(b.id);
+      const action = b.action === 'activate' ? 'activate' : b.action === 'reject' ? 'reject' : null;
+      if (!id || !action) return fail(res, 400, 'طلب غير مكتمل');
+      const duration = Object.prototype.hasOwnProperty.call(DURATIONS, String(b.duration)) ? String(b.duration) : 'month';
+      const row = await one('SELECT id, user_id FROM plus_requests WHERE id = $1', [id]);
+      if (!row) return fail(res, 404, 'الطلب مش موجود');
+      if (action === 'activate') {
+        const interval = DURATIONS[duration];
+        if (interval) {
+          await q(`UPDATE users SET premium = true, premium_since = COALESCE(premium_since, now()),
+                    premium_until = GREATEST(COALESCE(premium_until, now()), now()) + interval '${interval}'
+                    WHERE id = $1`, [row.user_id]);
+        } else {
+          await q(`UPDATE users SET premium = true, premium_since = COALESCE(premium_since, now()), premium_until = NULL WHERE id = $1`, [row.user_id]);
+        }
+        await q(`UPDATE plus_requests SET status = 'active', duration = $2, decided_at = now() WHERE id = $1`, [id, duration]);
+      } else {
+        await q(`UPDATE plus_requests SET status = 'rejected', decided_at = now() WHERE id = $1`, [id]);
+      }
+      const u2 = await one('SELECT premium, premium_until FROM users WHERE id = $1', [row.user_id]);
+      return json(res, 200, { ok: true, id, status: action === 'activate' ? 'active' : 'rejected', premium: premiumActive(u2), premiumUntil: u2.premium_until });
+    }
+
+    if (route === 'admin/settings' && method === 'GET') {
+      if (!isAdmin(req.headers.cookie)) return fail(res, 401, 'ادخل بكلمة السر الأول');
+      return json(res, 200, { plus: await plusConfig(q) });
+    }
+
+    if (route === 'admin/settings' && method === 'POST') {
+      if (!isAdmin(req.headers.cookie)) return fail(res, 401, 'ادخل بكلمة السر الأول');
+      const b = await readBody(req);
+      const price = Number(b.price);
+      if (!Number.isFinite(price) || price < 0 || price > 100000) return fail(res, 400, 'السعر مش منطقي');
+      const payUrl = String(b.payUrl || '').trim();
+      if (payUrl && !/^https?:\/\//.test(payUrl)) return fail(res, 400, 'لينك الدفع لازم يبدأ بـ http');
+      await q(`INSERT INTO app_settings (key, value) VALUES ('plus_price', $1) ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value`, [String(Math.round(price))]);
+      if (payUrl) await q(`INSERT INTO app_settings (key, value) VALUES ('plus_pay_url', $1) ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value`, [payUrl]);
+      return json(res, 200, { ok: true, plus: await plusConfig(q) });
+    }
 
     if (route === 'signup' && method === 'POST') {
       const b = await readBody(req);
@@ -169,12 +289,59 @@ export default async function handler(req, res) {
       return json(res, 200, { user: { id: Number(user.id), email: user.email, name: user.name } });
     }
 
+    // ------------------------------------------------------------------ بلس
+    if (route === 'plus/state' && method === 'GET') {
+      const cfg = await plusConfig(q);
+      const premium = premiumActive(user);
+      const last = await one(`SELECT status, created_at FROM plus_requests WHERE user_id = $1 ORDER BY created_at DESC LIMIT 1`, [user.id]);
+      const today = await one(
+        `SELECT COUNT(*)::int AS n FROM attempts
+          WHERE user_id = $1 AND created_at >= date_trunc('day', now() AT TIME ZONE 'Africa/Cairo')`, [user.id]);
+      return json(res, 200, {
+        premium, premiumUntil: user.premium_until, price: cfg.price, payUrl: cfg.payUrl, payHandle: cfg.payHandle,
+        features: PLUS_FEATURES, freeLessons: cfg.freeLessons, freeAnswersPerDay: cfg.freeAnswersPerDay,
+        answersToday: today.n, answersLeft: premium ? null : Math.max(0, cfg.freeAnswersPerDay - today.n),
+        lastRequest: last ? { status: last.status, createdAt: last.created_at } : null,
+      });
+    }
+
+    if (route === 'plus/request' && method === 'POST') {
+      const b = await readBody(req);
+      if (premiumActive(user)) return fail(res, 409, 'حسابك بلس بالفعل');
+      const reference = String(b.reference || '').trim().slice(0, 60) || null;
+      const senderName = String(b.senderName || '').trim().slice(0, 80);
+      const senderPhone = String(b.senderPhone || '').replace(/[^0-9+]/g, '').slice(0, 20);
+      if (senderName.length < 3) return fail(res, 400, 'اكتب الاسم اللي حوّلت بيه', 'senderName');
+      if (senderPhone.replace(/\D/g, '').length < 8) return fail(res, 400, 'اكتب رقم الموبايل اللي حوّلت منه', 'senderPhone');
+      const receipt = typeof b.receipt === 'string' && /^data:image\/(png|jpe?g|webp);base64,/.test(b.receipt) && b.receipt.length < 1500000 ? b.receipt : null;
+      if (!reference && !receipt) return fail(res, 400, 'اكتب رقم عملية التحويل أو ارفع صورة الإيصال');
+      const open = await one(`SELECT id FROM plus_requests WHERE user_id = $1 AND status = 'pending'`, [user.id]);
+      if (open) return fail(res, 409, 'عندك طلب مستني المراجعة، مش محتاج تبعت تاني');
+      const cfg = await plusConfig(q);
+      const row = await one(
+        `INSERT INTO plus_requests (user_id, email, amount, reference, receipt, sender_name, sender_phone)
+         VALUES ($1,$2,$3,$4,$5,$6,$7)
+         RETURNING id, status, created_at`, [user.id, user.email, cfg.price, reference, receipt, senderName, senderPhone]);
+      return json(res, 201, { request: { id: Number(row.id), status: row.status, createdAt: row.created_at } });
+    }
+
     if (route === 'state' && method === 'GET') {
-      return json(res, 200, await sessionState(user.id));
+      return json(res, 200, await sessionState(user.id, premiumActive(user)));
     }
 
     if (route === 'next' && method === 'POST') {
-      const state = await lessonProgress(user.id);
+      const premium = premiumActive(user);
+      if (!premium) {
+        const cfg = await plusConfig(q);
+        const today = await one(
+          `SELECT COUNT(*)::int AS n FROM attempts
+            WHERE user_id = $1 AND created_at >= date_trunc('day', now() AT TIME ZONE 'Africa/Cairo')`, [user.id]);
+        if (today.n >= cfg.freeAnswersPerDay) {
+          return json(res, 402, { error: 'خلصت إجاباتك المجانية النهاردة', field: null, plus: true,
+            reason: 'limit', used: today.n, limit: cfg.freeAnswersPerDay });
+        }
+      }
+      const state = await lessonProgress(user.id, premium);
       const rows = await q(
         'SELECT item_key, skill, strength::float, next_due FROM mastery WHERE user_id = $1', [user.id]);
       const next = chooseNext(rows, state.unlocked);
@@ -194,6 +361,17 @@ export default async function handler(req, res) {
     }
 
     if (route === 'answer' && method === 'POST') {
+      const premium = premiumActive(user);
+      if (!premium) {
+        const cfg = await plusConfig(q);
+        const today = await one(
+          `SELECT COUNT(*)::int AS n FROM attempts
+            WHERE user_id = $1 AND created_at >= date_trunc('day', now() AT TIME ZONE 'Africa/Cairo')`, [user.id]);
+        if (today.n >= cfg.freeAnswersPerDay) {
+          return json(res, 402, { error: 'خلصت إجاباتك المجانية النهاردة', field: null, plus: true,
+            reason: 'limit', used: today.n, limit: cfg.freeAnswersPerDay });
+        }
+      }
       const b = await readBody(req);
       const issued = await one(
         'SELECT id, item_key, skill, answer, answered FROM issued WHERE id = $1 AND user_id = $2',
@@ -237,7 +415,7 @@ export default async function handler(req, res) {
          new Date(Date.now() + intervalDays * 86400000), correct]);
 
       // the next question comes back with the verdict, so a round never stalls
-      const state = await lessonProgress(user.id);
+      const state = await lessonProgress(user.id, premium);
       const rows = await q('SELECT item_key, skill, strength::float, next_due FROM mastery WHERE user_id = $1', [user.id]);
       const next = chooseNext(rows, state.unlocked);
       const question = buildQuestion(next.key, next.skill);
@@ -272,8 +450,47 @@ export default async function handler(req, res) {
       });
     }
 
+    // التقرير التفصيلي — من مميزات بلس
+    if (route === 'report' && method === 'GET') {
+      if (!premiumActive(user)) return json(res, 402, { error: 'التقرير التفصيلي من مميزات بلس', field: null, plus: true });
+      const rows = await q(
+        `SELECT item_key, skill, strength::float, attempts, correct, last_seen
+           FROM mastery WHERE user_id = $1`, [user.id]);
+      const recent = await q(
+        `SELECT ended_at, total, correct FROM learning_sessions
+          WHERE user_id = $1 ORDER BY ended_at DESC LIMIT 12`, [user.id]);
+      const bySkill = {};
+      SKILLS.forEach((sk) => { bySkill[sk] = { attempts: 0, correct: 0, strength: 0, items: 0, accuracy: 0 }; });
+      const tallies = await q(
+        `SELECT skill, COUNT(*)::int AS n, COUNT(*) FILTER (WHERE correct)::int AS ok
+           FROM attempts WHERE user_id = $1 GROUP BY skill`, [user.id]);
+      tallies.forEach((t) => {
+        const b = bySkill[t.skill];
+        if (!b) return;
+        b.attempts = t.n; b.correct = t.ok;
+        b.accuracy = t.n ? Math.round((t.ok / t.n) * 100) : 0;
+      });
+      rows.forEach((r) => {
+        const b = bySkill[r.skill];
+        if (!b) return;
+        b.strength += r.strength; b.items += 1;
+      });
+      SKILLS.forEach((sk) => {
+        const b = bySkill[sk];
+        b.strength = b.items ? Number((b.strength / b.items).toFixed(2)) : 0;
+      });
+      const weak = rows.filter((r) => r.strength < 0.5).sort((a, b) => a.strength - b.strength)
+        .slice(0, 8).map((r) => ({ key: r.item_key, skill: r.skill, strength: r.strength }));
+      const strong = rows.filter((r) => r.strength >= 0.8).length;
+      return json(res, 200, {
+        bySkill, weak, strong, touched: rows.length,
+        sessions: recent.map((r) => ({ endedAt: r.ended_at, total: r.total, correct: r.correct,
+          score: r.total ? Math.round((r.correct / r.total) * 100) : 0 })),
+      });
+    }
+
     if (route === 'progress' && method === 'GET') {
-      const state = await sessionState(user.id);
+      const state = await sessionState(user.id, premiumActive(user));
       const rows = await q(
         `SELECT item_key, skill, strength::float, attempts, correct, last_seen
            FROM mastery WHERE user_id = $1`, [user.id]);
