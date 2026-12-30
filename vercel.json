@@ -1,11 +1,37 @@
 {
   "rewrites": [
     {
+      "source": "/admin",
+      "destination": "/admin.html"
+    },
+    {
+      "source": "/download",
+      "destination": "/download.html"
+    },
+    {
       "source": "/api/(.*)",
       "destination": "/api/[...path]"
     }
   ],
   "headers": [
+    {
+      "source": "/admin.html",
+      "headers": [
+        {
+          "key": "Cache-Control",
+          "value": "public, max-age=0, must-revalidate"
+        }
+      ]
+    },
+    {
+      "source": "/download.html",
+      "headers": [
+        {
+          "key": "Cache-Control",
+          "value": "public, max-age=0, must-revalidate"
+        }
+      ]
+    },
     {
       "source": "/(app.js|styles.css|index.html|sw.js)",
       "headers": [
