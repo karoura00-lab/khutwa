@@ -201,6 +201,7 @@ function viewLanding() {
       </form>
       <hr class="sep">
             <a class="btn ghost" href="/api/auth/google/start" style="display:block;text-align:center;margin:10px 0">الدخول بحساب جوجل</a>
+            <a class="btn ghost" href="https://karoura-apps.vercel.app/?app=khutwa" style="display:block;text-align:center;margin:10px 0">دخول بحساب واحد لكل التطبيقات</a>
 <p class="muted">ما عندكش حساب؟ <a href="#/signup">اعمل حساب جديد</a></p>
       <p class="muted">عايز تجرّب؟ حساب العرض <bdi><b>demo@khutwa.app</b></bdi> والباسورد <bdi><b>demo1234</b></bdi></p>
     </div>`;
