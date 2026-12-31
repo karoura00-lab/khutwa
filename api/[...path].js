@@ -144,7 +144,7 @@ export default async function handler(req, res) {
         return res.end();
       }
       const state = String(url.searchParams.get('state') || '');
-      const saved = parseCookies(req.headers.cookie)[GOOGLE_STATE_COOKIE] || '';
+      const saved = cookies(req.headers.cookie)[GOOGLE_STATE_COOKIE] || '';
       if (!state || state !== saved) return fail(res, 400, 'الطلب ده انتهت صلاحيته، جرّب تدخل تاني');
       const code = String(url.searchParams.get('code') || '');
       if (!code) return fail(res, 400, 'جوجل مارجّعش كود');

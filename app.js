@@ -807,8 +807,16 @@ route();
 // PWA: installable app shell for خطوة.
 let INSTALL_PROMPT = null;
 if ('serviceWorker' in navigator) {
+  // لو النسخة الجديدة من الـservice worker خدت مكان القديمة، نعمل تحديث مرة واحدة
+  // عشان الصفحة تفتح على الكود الجديد من غير ما المستخدم يعمل حاجة.
+  let swReloaded = false;
+  navigator.serviceWorker.addEventListener('controllerchange', () => {
+    if (swReloaded) return;
+    swReloaded = true;
+    location.reload();
+  });
   window.addEventListener('load', () => {
-    navigator.serviceWorker.register('/sw.js').catch(() => {});
+    navigator.serviceWorker.register('/sw.js').then((reg) => reg.update()).catch(() => {});
   });
 }
 window.addEventListener('beforeinstallprompt', (e) => {
